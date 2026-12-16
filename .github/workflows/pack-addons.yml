@@ -1,0 +1,140 @@
+name: Pack Minecraft 1.16 Addons
+
+on:
+  workflow_dispatch:
+    inputs:
+      download_urls:
+        description: >-
+          Direct download URLs, one per line (for example .mcaddon, .mcpack,
+          or .zip files). Use the file download URL, not an MCPEDL page.
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    name: Download, bundle, and release addons
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download addon files
+        env:
+          DOWNLOAD_URLS: ${{ inputs.download_urls }}
+          DOWNLOAD_DIR: ${{ runner.temp }}/minecraft-1.16-addons
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from email.message import Message
+          from pathlib import Path
+          from urllib.parse import unquote, urlsplit
+          from urllib.request import Request, urlopen
+
+          urls = [
+              line.strip()
+              for line in os.environ.get("DOWNLOAD_URLS", "").splitlines()
+              if line.strip() and not line.lstrip().startswith("#")
+          ]
+          if not urls:
+              raise SystemExit("Provide at least one direct download URL, one per line.")
+
+          download_dir = Path(os.environ["DOWNLOAD_DIR"])
+          download_dir.mkdir(parents=True, exist_ok=False)
+
+          def filename_from_response(headers, final_url, index):
+              disposition = headers.get("Content-Disposition")
+              filename = None
+              if disposition:
+                  message = Message()
+                  message["content-disposition"] = disposition
+                  filename = message.get_filename()
+
+              if not filename:
+                  filename = unquote(urlsplit(final_url).path.rsplit("/", 1)[-1])
+
+              # Never use any path provided by a remote server as a local path.
+              filename = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+              filename = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).strip("._-")
+              if not filename:
+                  filename = f"addon-{index:02d}.download"
+              return f"{index:02d}-{filename[:180]}"
+
+          for index, url in enumerate(urls, start=1):
+              parsed = urlsplit(url)
+              if parsed.scheme != "https" or not parsed.netloc:
+                  raise SystemExit(
+                      f"Line {index}: use a complete HTTPS direct download URL."
+                  )
+
+              request = Request(
+                  url,
+                  headers={"User-Agent": "Mozilla/5.0 (compatible; AddonPackager/1.0)"},
+              )
+              print(f"Downloading addon {index} of {len(urls)}...")
+              with urlopen(request, timeout=60) as response:
+                  final_url = urlsplit(response.geturl())
+                  if final_url.scheme != "https":
+                      raise SystemExit(
+                          f"Line {index}: download redirected to a non-HTTPS URL."
+                      )
+
+                  content_type = response.headers.get_content_type().lower()
+                  if content_type in {"text/html", "application/xhtml+xml"}:
+                      raise SystemExit(
+                          f"Line {index}: the URL returned a web page, not an addon file. "
+                          "Use the host's direct download URL."
+                      )
+
+                  filename = filename_from_response(
+                      response.headers, response.geturl(), index
+                  )
+                  destination = download_dir / filename
+                  size = 0
+                  with destination.open("wb") as output:
+                      while True:
+                          chunk = response.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          output.write(chunk)
+                          size += len(chunk)
+
+              if size == 0:
+                  destination.unlink(missing_ok=True)
+                  raise SystemExit(f"Line {index}: the downloaded file was empty.")
+              print(f"Saved {destination.name} ({size:,} bytes).")
+          PY
+
+      - name: Create minecraft-1.16-addons.zip
+        env:
+          DOWNLOAD_DIR: ${{ runner.temp }}/minecraft-1.16-addons
+          ARCHIVE_PATH: ${{ github.workspace }}/minecraft-1.16-addons.zip
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          download_dir = Path(os.environ["DOWNLOAD_DIR"])
+          files = sorted(path for path in download_dir.iterdir() if path.is_file())
+          if not files:
+              raise SystemExit("No addon files were downloaded; refusing to make an empty archive.")
+
+          archive_path = Path(os.environ["ARCHIVE_PATH"])
+          with ZipFile(archive_path, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
+              for path in files:
+                  archive.write(path, arcname=path.name)
+
+          print(f"Created {archive_path} ({archive_path.stat().st_size:,} bytes).")
+          PY
+
+      - name: Create GitHub Release and upload archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: addons-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          gh release create "$TAG_NAME" "$GITHUB_WORKSPACE/minecraft-1.16-addons.zip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Minecraft 1.16 Addons (run $GITHUB_RUN_NUMBER)" \
+            --notes "Automated addon archive created by workflow run $GITHUB_RUN_NUMBER."
