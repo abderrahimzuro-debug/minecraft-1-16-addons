@@ -5,10 +5,15 @@ on:
     inputs:
       download_urls:
         description: >-
-          Direct download URLs, one per line (for example .mcaddon, .mcpack,
-          or .zip files). Use the file download URL, not an MCPEDL page.
+          One HTTPS addon URL per line. Direct file links are supported, and
+          MediaFire share pages are resolved when possible; MCPEDL pages are not.
         required: true
         type: string
+      dry_run:
+        description: Download and bundle only; do not create a release (useful for testing).
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -26,10 +31,88 @@ jobs:
           python3 - <<'PY'
           import os
           import re
+          import shutil
           from email.message import Message
+          from html.parser import HTMLParser
           from pathlib import Path
-          from urllib.parse import unquote, urlsplit
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import unquote, urljoin, urlsplit
           from urllib.request import Request, urlopen
+
+          MAX_MEDIAFIRE_PAGE_BYTES = 5 * 1024 * 1024
+
+          def is_mediafire_host(host):
+              host = (host or "").lower().rstrip(".")
+              return host == "mediafire.com" or host.endswith(".mediafire.com")
+
+          class MediaFireLinkParser(HTMLParser):
+              def __init__(self, base_url):
+                  super().__init__()
+                  self.base_url = base_url
+                  self.links = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag.lower() != "a":
+                      return
+                  attributes = {key.lower(): value or "" for key, value in attrs}
+                  href = attributes.get("href")
+                  if not href:
+                      return
+
+                  candidate = urljoin(self.base_url, href)
+                  parsed = urlsplit(candidate)
+                  host = (parsed.hostname or "").lower()
+                  is_download_host = is_mediafire_host(host) and host.startswith("download")
+                  if parsed.scheme == "https" and is_download_host:
+                      self.links.append(candidate)
+
+          def find_mediafire_download(page_url, page_body, charset):
+              parser = MediaFireLinkParser(page_url)
+              parser.feed(page_body.decode(charset or "utf-8", errors="replace"))
+              return parser.links[0] if parser.links else None
+
+          def open_download(url, line_number, resolve_mediafire_page=True):
+              request = Request(
+                  url,
+                  headers={"User-Agent": "Mozilla/5.0 (compatible; AddonPackager/1.0)"},
+              )
+              try:
+                  response = urlopen(request, timeout=60)
+              except HTTPError as error:
+                  error.close()
+                  raise SystemExit(f"Line {line_number}: download server returned HTTP {error.code}.")
+              except URLError as error:
+                  raise SystemExit(f"Line {line_number}: unable to download the URL ({error.reason}).")
+
+              final_url = response.geturl()
+              final = urlsplit(final_url)
+              if final.scheme != "https":
+                  response.close()
+                  raise SystemExit(f"Line {line_number}: download redirected to a non-HTTPS URL.")
+
+              content_type = response.headers.get_content_type().lower()
+              if content_type not in {"text/html", "application/xhtml+xml"}:
+                  return response
+
+              if resolve_mediafire_page and is_mediafire_host(final.hostname):
+                  page_body = response.read(MAX_MEDIAFIRE_PAGE_BYTES + 1)
+                  charset = response.headers.get_content_charset()
+                  response.close()
+                  if len(page_body) > MAX_MEDIAFIRE_PAGE_BYTES:
+                      raise SystemExit(f"Line {line_number}: MediaFire page was unexpectedly large.")
+                  direct_url = find_mediafire_download(final_url, page_body, charset)
+                  if direct_url:
+                      return open_download(direct_url, line_number, resolve_mediafire_page=False)
+                  raise SystemExit(
+                      f"Line {line_number}: could not find a direct download on the MediaFire page. "
+                      "Copy the file's download link and try again."
+                  )
+
+              response.close()
+              raise SystemExit(
+                  f"Line {line_number}: the URL returned a web page, not an addon file. "
+                  "Use a direct download URL; MCPEDL listing pages are not downloadable files."
+              )
 
           urls = [
               line.strip()
@@ -37,10 +120,11 @@ jobs:
               if line.strip() and not line.lstrip().startswith("#")
           ]
           if not urls:
-              raise SystemExit("Provide at least one direct download URL, one per line.")
+              raise SystemExit("Provide at least one HTTPS download URL, one per line.")
 
           download_dir = Path(os.environ["DOWNLOAD_DIR"])
-          download_dir.mkdir(parents=True, exist_ok=False)
+          shutil.rmtree(download_dir, ignore_errors=True)
+          download_dir.mkdir(parents=True, exist_ok=True)
 
           def filename_from_response(headers, final_url, index):
               disposition = headers.get("Content-Disposition")
@@ -62,30 +146,11 @@ jobs:
 
           for index, url in enumerate(urls, start=1):
               parsed = urlsplit(url)
-              if parsed.scheme != "https" or not parsed.netloc:
-                  raise SystemExit(
-                      f"Line {index}: use a complete HTTPS direct download URL."
-                  )
+              if parsed.scheme != "https" or not parsed.hostname:
+                  raise SystemExit(f"Line {index}: use a complete HTTPS download URL.")
 
-              request = Request(
-                  url,
-                  headers={"User-Agent": "Mozilla/5.0 (compatible; AddonPackager/1.0)"},
-              )
               print(f"Downloading addon {index} of {len(urls)}...")
-              with urlopen(request, timeout=60) as response:
-                  final_url = urlsplit(response.geturl())
-                  if final_url.scheme != "https":
-                      raise SystemExit(
-                          f"Line {index}: download redirected to a non-HTTPS URL."
-                      )
-
-                  content_type = response.headers.get_content_type().lower()
-                  if content_type in {"text/html", "application/xhtml+xml"}:
-                      raise SystemExit(
-                          f"Line {index}: the URL returned a web page, not an addon file. "
-                          "Use the host's direct download URL."
-                      )
-
+              with open_download(url, index) as response:
                   filename = filename_from_response(
                       response.headers, response.geturl(), index
                   )
@@ -108,7 +173,7 @@ jobs:
       - name: Create minecraft-1.16-addons.zip
         env:
           DOWNLOAD_DIR: ${{ runner.temp }}/minecraft-1.16-addons
-          ARCHIVE_PATH: ${{ github.workspace }}/minecraft-1.16-addons.zip
+          ARCHIVE_PATH: ${{ runner.temp }}/minecraft-1.16-addons.zip
         run: |
           python3 - <<'PY'
           import os
@@ -129,12 +194,18 @@ jobs:
           PY
 
       - name: Create GitHub Release and upload archive
+        if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: addons-${{ github.run_id }}-${{ github.run_attempt }}
+          ARCHIVE_PATH: ${{ runner.temp }}/minecraft-1.16-addons.zip
         run: |
-          gh release create "$TAG_NAME" "$GITHUB_WORKSPACE/minecraft-1.16-addons.zip" \
+          gh release create "$TAG_NAME" "$ARCHIVE_PATH" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "Minecraft 1.16 Addons (run $GITHUB_RUN_NUMBER)" \
             --notes "Automated addon archive created by workflow run $GITHUB_RUN_NUMBER."
+
+      - name: Report dry-run result
+        if: ${{ inputs.dry_run || github.ref != 'refs/heads/main' }}
+        run: echo "Archive created; release skipped for a dry run or non-main ref."
